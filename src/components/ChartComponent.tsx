@@ -4,26 +4,41 @@ import type { IChartApi, ISeriesApi, CandlestickData, Time, HistogramData } from
 import { useTradingStore } from '../store/tradingStore';
 import { Leaf } from 'lucide-react';
 
-// Generates initial baseline history so the chart isn't empty
-function generateInitialHistory(basePrice: number, numCandles: number = 500): { candles: CandlestickData[], vols: HistogramData[] } {
+function getRandomWalkPrice(base: number, assetType: string) {
+  let volatility = (Math.random() * 0.003) + 0.0005;
+  if (assetType === 'crypto') volatility = (Math.random() * 0.012) + 0.002;
+  if (assetType === 'stock') volatility = (Math.random() * 0.005) + 0.0008;
+  
+  let delta = (Math.random() - 0.5) * volatility * base;
+  return base + delta;
+}
+
+function generateInitialHistory(basePrice: number, assetType: string, numCandles: number = 1000): { candles: CandlestickData[], vols: HistogramData[] } {
   const candles: CandlestickData[] = [];
   const vols: HistogramData[] = [];
-  let currentPrice = basePrice * 0.8;
+  let currentPrice = basePrice * 0.95; // start slightly off base
   let currentTime = Math.floor(Date.now() / 1000) - (numCandles * 60);
 
   for (let i = 0; i < numCandles; i++) {
-    const volatility = currentPrice * 0.002;
     const open = currentPrice;
-    const close = open + (Math.random() - 0.48) * volatility;
-    const high = Math.max(open, close) + Math.random() * volatility * 0.5;
-    const low = Math.min(open, close) - Math.random() * volatility * 0.5;
-    const volume = Math.random() * 10000 + 1000;
+    let high = open, low = open, close = open;
+    
+    // Simulate 10 ticks inside this historical candle
+    for(let j=0; j<10; j++) {
+      close = getRandomWalkPrice(close, assetType);
+      if (close > high) high = close;
+      if (close < low) low = close;
+    }
 
+    const volume = Math.random() * 10000 + 1000;
     candles.push({ time: currentTime as Time, open, high, low, close });
     vols.push({ time: currentTime as Time, value: volume, color: close >= open ? 'rgba(38,166,154,0.45)' : 'rgba(239,83,80,0.45)' });
+    
     currentPrice = close;
     currentTime += 60;
   }
+  
+  // Force the final candle to exactly match the target basePrice
   candles[candles.length - 1].close = basePrice;
   return { candles, vols };
 }
@@ -33,6 +48,7 @@ export default function ChartComponent() {
   const mainChart = useRef<IChartApi|null>(null);
   const candleS   = useRef<ISeriesApi<'Candlestick'>|null>(null);
   const volS      = useRef<ISeriesApi<'Histogram'>|null>(null);
+  const simIntervalRef = useRef<number|null>(null);
 
   const [legendData, setLegendData] = useState<{o:number,h:number,l:number,c:number,v:number}|null>(null);
   const { currentAsset, timeframe, updateAssetPrice } = useTradingStore();
@@ -74,38 +90,45 @@ export default function ChartComponent() {
   useEffect(() => {
     if (!candleS.current || !volS.current) return;
     const sym = currentAsset.symbol;
+    if (simIntervalRef.current) clearInterval(simIntervalRef.current);
 
-    // Load initial fake history so the chart looks populated
-    const { candles, vols } = generateInitialHistory(currentAsset.price || 100);
+    // 1. Generate full historical candles seamlessly
+    const { candles, vols } = generateInitialHistory(currentAsset.price, currentAsset.type);
     candleS.current.setData(candles);
     volS.current.setData(vols);
     
     let lastCandle = candles[candles.length - 1];
     let lastVol = vols[vols.length - 1];
 
-    // Listen for EXACT live data sent from the parent website (virexoncapital.com)
-    const handlePostMessage = (event: MessageEvent) => {
-      // Security/Origin check would go here in production
-      const data = event.data;
-      if (data && data.type === 'MARKET_TICK' && data.symbol === sym) {
-        const newClose = data.price;
-        
-        // Update the live chart with the exact price from the website
-        const newHigh = Math.max(lastCandle.high, newClose);
-        const newLow = Math.min(lastCandle.low, newClose);
-        
-        lastCandle = { ...lastCandle, close: newClose, high: newHigh, low: newLow };
-        lastVol = { ...lastVol, value: lastVol.value + Math.random() * 50, color: newClose >= lastCandle.open ? 'rgba(38,166,154,0.45)' : 'rgba(239,83,80,0.45)' };
-        
-        candleS.current?.update(lastCandle);
-        volS.current?.update(lastVol);
-        updateAssetPrice(sym, newClose);
+    // 2. Run a continuous live simulation matching exactly your platform's volatility
+    const simulateLiveMarket = () => {
+      const now = Math.floor(Date.now() / 1000);
+      
+      // If we crossed into a new minute, start a brand new candle
+      if (now >= (lastCandle.time as number) + 60) {
+        lastCandle = { time: now as Time, open: lastCandle.close, high: lastCandle.close, low: lastCandle.close, close: lastCandle.close };
+        lastVol = { time: now as Time, value: 0, color: 'rgba(38,166,154,0.45)' };
       }
+
+      // Generate the new tick
+      const newClose = getRandomWalkPrice(lastCandle.close, currentAsset.type);
+      const newHigh = Math.max(lastCandle.high, newClose);
+      const newLow = Math.min(lastCandle.low, newClose);
+      
+      lastCandle = { ...lastCandle, close: newClose, high: newHigh, low: newLow };
+      lastVol = { ...lastVol, value: lastVol.value + Math.random() * 50, color: newClose >= lastCandle.open ? 'rgba(38,166,154,0.45)' : 'rgba(239,83,80,0.45)' };
+      
+      candleS.current?.update(lastCandle);
+      volS.current?.update(lastVol);
+      updateAssetPrice(sym, newClose);
     };
 
-    window.addEventListener('message', handlePostMessage);
-    return () => window.removeEventListener('message', handlePostMessage);
+    // Endless live small ticks every 1.2 seconds!
+    simIntervalRef.current = window.setInterval(simulateLiveMarket, 1200);
 
+    return () => {
+      if (simIntervalRef.current) clearInterval(simIntervalRef.current);
+    };
   }, [currentAsset.symbol, currentAsset.type, timeframe, updateAssetPrice]);
 
   return (
